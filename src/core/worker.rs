@@ -1,10 +1,11 @@
 //! Background orchestrator worker.
 //!
 //! Owns conversation history, tool audit log, pending confirmation state, cancellable LLM
-//! streaming tasks, and reminder polling. The UI communicates with this worker exclusively
-//! via bounded channels (`UiCommand` in, `WorkerEvent` out), so the render loop never blocks.
+//! streaming/download tasks, voice STT/TTS coordination, live provider switching, and
+//! reminder polling. The UI communicates with this worker exclusively via bounded channels.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,28 +13,33 @@ use chrono::{Local, Utc};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::config::{LlmConfig, Provider};
 use crate::core::client::{
     self, ChatMessage, ChatRole, ClientError, LlmClient, TOOL_RESULT_PREFIX,
 };
+use crate::core::embedded::ModelStateCallback;
 use crate::core::executor::Executor;
 use crate::core::messages::{
-    AssistantStatus, ChatEntry, Notice, NoticeLevel, PendingAction, Role, ToolLogEntry,
-    ToolStatus, UiCommand, WorkerEvent,
+    AssistantStatus, ChatEntry, ModelState, Notice, NoticeLevel, PendingAction, Role,
+    ToolLogEntry, ToolStatus, UiCommand, WorkerEvent,
 };
 use crate::core::parser::{self, AssistantAction, ParseError, ParsedResponse};
 use crate::storage;
 use crate::tools::telemetry::Repaint;
+use crate::voice::{VoiceController, VoiceError};
 
 const HISTORY_FILE: &str = "history.json";
 const TOOL_LOG_FILE: &str = "tool_log.json";
 const REMINDER_POLL_SECS: u64 = 15;
 const DELTA_CHANNEL_CAPACITY: usize = 64;
-const GEN_DONE_CAPACITY: usize = 8;
+const TASK_DONE_CAPACITY: usize = 8;
 
 /// Dependencies required to start the background worker.
 pub struct WorkerDeps {
+    pub llm_cfg: LlmConfig,
     pub client: Arc<LlmClient>,
     pub executor: Arc<Executor>,
+    pub voice: VoiceController,
     pub data_dir: PathBuf,
     pub context_messages: usize,
     pub max_history: usize,
@@ -47,22 +53,50 @@ struct GenDone {
     result: Result<String, ClientError>,
 }
 
+struct DownloadDone {
+    id: u64,
+    result: Result<(), ClientError>,
+}
+
+struct SttDone {
+    id: u64,
+    result: Result<String, VoiceError>,
+}
+
 struct WorkerState {
     deps: WorkerDeps,
     event_tx: mpsc::Sender<WorkerEvent>,
     repaint: Repaint,
     gen_done_tx: mpsc::Sender<GenDone>,
+    download_done_tx: mpsc::Sender<DownloadDone>,
+    stt_done_tx: mpsc::Sender<SttDone>,
     history_path: PathBuf,
     tool_log_path: PathBuf,
     history: Vec<ChatEntry>,
     tool_log: Vec<ToolLogEntry>,
-    active_gen: Option<(u64, JoinHandle<()>)>,
-    next_gen_id: u64,
+    active_gen: Option<(u64, Arc<AtomicBool>, JoinHandle<()>)>,
+    active_download: Option<(u64, Arc<AtomicBool>, JoinHandle<()>)>,
+    active_stt: Option<(u64, JoinHandle<()>)>,
+    next_task_id: u64,
     pending_action: Option<PendingAction>,
     next_action_id: u64,
 }
 
 impl WorkerState {
+    fn next_id(&mut self) -> u64 {
+        self.next_task_id = self.next_task_id.wrapping_add(1);
+        self.next_task_id
+    }
+
+    fn model_state_callback(&self) -> ModelStateCallback {
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        Arc::new(move |state: ModelState| {
+            let _ = tx.try_send(WorkerEvent::ModelState(state));
+            repaint();
+        })
+    }
+
     async fn emit(&self, event: WorkerEvent) {
         if self.event_tx.send(event).await.is_ok() {
             (self.repaint)();
@@ -76,6 +110,18 @@ impl WorkerState {
 
     async fn set_status(&self, status: AssistantStatus) {
         self.emit(WorkerEvent::Status(status)).await;
+    }
+
+    async fn emit_client_state(&self) {
+        self.emit(WorkerEvent::ProviderChanged {
+            provider: self.deps.client.provider(),
+            label: self.deps.client.label().to_owned(),
+        })
+        .await;
+        if let Some(engine) = self.deps.client.embedded() {
+            self.emit(WorkerEvent::ModelState(engine.initial_state()))
+                .await;
+        }
     }
 
     async fn push_chat(&mut self, entry: ChatEntry) {
@@ -135,10 +181,36 @@ impl WorkerState {
     }
 
     async fn abort_generation(&mut self) {
-        if let Some((_id, handle)) = self.active_gen.take() {
+        if let Some((_id, cancel, handle)) = self.active_gen.take() {
+            cancel.store(true, Ordering::Relaxed);
             handle.abort();
             let _ = handle.await;
             self.emit(WorkerEvent::StreamFinished).await;
+        }
+    }
+
+    async fn abort_download(&mut self) {
+        if let Some((_id, cancel, handle)) = self.active_download.take() {
+            cancel.store(true, Ordering::Relaxed);
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    async fn abort_stt(&mut self) {
+        if let Some((_id, handle)) = self.active_stt.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    async fn abort_all_tasks(&mut self) {
+        self.abort_generation().await;
+        self.abort_download().await;
+        self.abort_stt().await;
+        if let Some(rec) = self.deps.voice.stop_listening() {
+            drop(rec);
+            self.emit(WorkerEvent::AudioLevel(0.0)).await;
         }
     }
 
@@ -185,13 +257,15 @@ impl WorkerState {
 
     async fn start_generation(&mut self, messages: Vec<ChatMessage>, allow_actions: bool) {
         self.abort_generation().await;
-        self.next_gen_id = self.next_gen_id.wrapping_add(1);
-        let id = self.next_gen_id;
+        let id = self.next_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
 
         let client = Arc::clone(&self.deps.client);
         let event_tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint);
         let gen_done_tx = self.gen_done_tx.clone();
+        let on_model_state = self.model_state_callback();
 
         let handle = tokio::spawn(async move {
             emit_raw(&event_tx, &repaint, WorkerEvent::Status(AssistantStatus::Thinking)).await;
@@ -199,7 +273,9 @@ impl WorkerState {
 
             let (delta_tx, mut delta_rx) = mpsc::channel::<String>(DELTA_CHANNEL_CAPACITY);
             let stream_fut = async move {
-                let res = client.stream_chat(&messages, &delta_tx).await;
+                let res = client
+                    .stream_chat(&messages, &delta_tx, cancel_for_task, on_model_state)
+                    .await;
                 drop(delta_tx);
                 res
             };
@@ -219,7 +295,7 @@ impl WorkerState {
                 }
             };
             // Running both futures inside the same task ensures `handle.abort()` cancels
-            // the HTTP stream and delta forwarder together.
+            // the stream and delta forwarder together.
             let (result, ()) = tokio::join!(stream_fut, forward_fut);
             let _ = gen_done_tx
                 .send(GenDone {
@@ -230,7 +306,20 @@ impl WorkerState {
                 .await;
         });
 
-        self.active_gen = Some((id, handle));
+        self.active_gen = Some((id, cancel, handle));
+    }
+
+    async fn submit_text(&mut self, raw: &str) {
+        let text = raw.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.abort_all_tasks().await;
+        self.deps.voice.stop_speaking();
+        self.clear_pending_action().await;
+        self.push_chat(ChatEntry::new(Role::User, text)).await;
+        let messages = self.build_context(&self.history);
+        self.start_generation(messages, true).await;
     }
 
     async fn load_initial_state(&mut self) {
@@ -285,6 +374,9 @@ impl WorkerState {
             tools: self.tool_log.clone(),
         })
         .await;
+        self.emit_client_state().await;
+        self.emit(WorkerEvent::TtsStateChanged(self.deps.voice.tts_enabled()))
+            .await;
 
         for w in warnings {
             self.emit_notice(NoticeLevel::Warning, w).await;
@@ -298,15 +390,7 @@ impl WorkerState {
     async fn handle_command(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::Submit(raw) => {
-                let text = raw.trim();
-                if text.is_empty() {
-                    return;
-                }
-                self.abort_generation().await;
-                self.clear_pending_action().await;
-                self.push_chat(ChatEntry::new(Role::User, text)).await;
-                let messages = self.build_context(&self.history);
-                self.start_generation(messages, true).await;
+                self.submit_text(&raw).await;
             }
             UiCommand::ResolveAction { id, approved } => {
                 let matches = self.pending_action.as_ref().is_some_and(|p| p.id == id);
@@ -336,17 +420,26 @@ impl WorkerState {
                 self.execute_action(pending.action).await;
             }
             UiCommand::Cancel => {
-                let had_active = self.active_gen.is_some();
+                let had_active = self.active_gen.is_some()
+                    || self.active_download.is_some()
+                    || self.active_stt.is_some()
+                    || self.deps.voice.is_listening();
                 let had_pending = self.pending_action.is_some();
-                self.abort_generation().await;
+                self.abort_all_tasks().await;
+                self.deps.voice.stop_speaking();
                 self.clear_pending_action().await;
                 self.set_status(AssistantStatus::Idle).await;
+                if let Some(engine) = self.deps.client.embedded() {
+                    self.emit(WorkerEvent::ModelState(engine.initial_state()))
+                        .await;
+                }
                 if had_active || had_pending {
                     self.emit_notice(NoticeLevel::Info, "Cancelled.").await;
                 }
             }
             UiCommand::WipeHistory => {
-                self.abort_generation().await;
+                self.abort_all_tasks().await;
+                self.deps.voice.stop_speaking();
                 self.clear_pending_action().await;
                 self.history.clear();
                 self.tool_log.clear();
@@ -385,6 +478,208 @@ impl WorkerState {
                 )
                 .await;
             }
+            UiCommand::SwitchProvider(target) => {
+                self.switch_provider(target).await;
+            }
+            UiCommand::DownloadEmbeddedModel => {
+                self.start_model_download().await;
+            }
+            UiCommand::UnloadEmbeddedModel => {
+                if let Some(engine) = self.deps.client.embedded().cloned() {
+                    self.abort_generation().await;
+                    engine.unload().await;
+                    self.emit(WorkerEvent::ModelState(engine.initial_state()))
+                        .await;
+                    self.emit_notice(NoticeLevel::Info, "Built-in model unloaded from RAM.")
+                        .await;
+                }
+            }
+            UiCommand::ToggleVoiceListening => {
+                self.toggle_voice_listening().await;
+            }
+            UiCommand::SetTtsEnabled(enabled) => {
+                self.deps.voice.set_tts_enabled(enabled);
+                self.emit(WorkerEvent::TtsStateChanged(enabled)).await;
+            }
+            UiCommand::StopSpeaking => {
+                self.deps.voice.stop_speaking();
+            }
+        }
+    }
+
+    async fn switch_provider(&mut self, target: Provider) {
+        self.abort_all_tasks().await;
+        self.deps.voice.stop_speaking();
+        self.clear_pending_action().await;
+
+        if self.deps.client.provider() == Provider::Embedded && target != Provider::Embedded {
+            if let Some(engine) = self.deps.client.embedded() {
+                engine.unload().await;
+            }
+        }
+
+        let apps = self.deps.executor.whitelist().app_names();
+        match LlmClient::for_provider(&self.deps.llm_cfg, target, &self.deps.data_dir, apps) {
+            Ok((new_client, warning)) => {
+                let label = new_client.label().to_owned();
+                let effective = new_client.provider();
+                self.deps.client = Arc::new(new_client);
+                self.emit_client_state().await;
+                self.set_status(AssistantStatus::Idle).await;
+                if let Some(w) = warning {
+                    self.emit_notice(NoticeLevel::Warning, w).await;
+                } else {
+                    self.emit_notice(
+                        NoticeLevel::Info,
+                        format!("Switched AI engine to {} ({label}).", effective.display_name()),
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                self.emit_notice(
+                    NoticeLevel::Error,
+                    format!("Could not switch to {}: {err}", target.display_name()),
+                )
+                .await;
+                self.set_status(AssistantStatus::Idle).await;
+            }
+        }
+    }
+
+    async fn start_model_download(&mut self) {
+        let Some(engine) = self.deps.client.embedded().cloned() else {
+            self.emit_notice(
+                NoticeLevel::Info,
+                "Switch to 'Built-in' to download the embedded local model.",
+            )
+            .await;
+            return;
+        };
+        if self.active_download.is_some() {
+            return;
+        }
+        self.abort_generation().await;
+
+        let id = self.next_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_task = Arc::clone(&cancel);
+        let on_state = self.model_state_callback();
+        let done_tx = self.download_done_tx.clone();
+        self.set_status(AssistantStatus::Downloading).await;
+
+        let handle = tokio::spawn(async move {
+            let result = engine
+                .ensure_downloaded(&on_state, &cancel_task)
+                .await
+                .map(|_| ());
+            let _ = done_tx.send(DownloadDone { id, result }).await;
+        });
+        self.active_download = Some((id, cancel, handle));
+    }
+
+    async fn toggle_voice_listening(&mut self) {
+        if let Some(recorder) = self.deps.voice.stop_listening() {
+            self.emit(WorkerEvent::AudioLevel(0.0)).await;
+            self.set_status(AssistantStatus::Transcribing).await;
+            let stt = self.deps.voice.stt_engine();
+            let id = self.next_id();
+            let done_tx = self.stt_done_tx.clone();
+
+            let handle = tokio::spawn(async move {
+                let result = match tokio::task::spawn_blocking(move || recorder.stop()).await {
+                    Ok(Ok(audio)) => stt.transcribe(audio).await,
+                    Ok(Err(err)) => Err(err),
+                    Err(err) => Err(VoiceError::Audio(format!("recorder join failed: {err}"))),
+                };
+                let _ = done_tx.send(SttDone { id, result }).await;
+            });
+            self.active_stt = Some((id, handle));
+            return;
+        }
+
+        // Starting a new capture cancels any running reply/download/STT cleanly.
+        self.abort_all_tasks().await;
+        self.deps.voice.stop_speaking();
+
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        let on_level = Arc::new(move |level: f32| {
+            let _ = tx.try_send(WorkerEvent::AudioLevel(level));
+            repaint();
+        });
+
+        match self.deps.voice.start_listening(on_level) {
+            Ok(()) => self.set_status(AssistantStatus::Listening).await,
+            Err(err) => {
+                self.emit_notice(NoticeLevel::Error, format!("Microphone error: {err}"))
+                    .await;
+                self.set_status(AssistantStatus::Idle).await;
+            }
+        }
+    }
+
+    async fn handle_download_done(&mut self, done: DownloadDone) {
+        let is_current = self
+            .active_download
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == done.id);
+        if !is_current {
+            return;
+        }
+        self.active_download = None;
+        match done.result {
+            Ok(()) => {
+                self.emit_notice(NoticeLevel::Info, "Built-in AI model downloaded and ready.")
+                    .await;
+            }
+            Err(ClientError::Cancelled) => {
+                self.emit_notice(NoticeLevel::Info, "Model download cancelled.")
+                    .await;
+            }
+            Err(err) => {
+                self.emit_notice(NoticeLevel::Error, format!("Model download failed: {err}"))
+                    .await;
+            }
+        }
+        if let Some(engine) = self.deps.client.embedded() {
+            self.emit(WorkerEvent::ModelState(engine.initial_state()))
+                .await;
+        }
+        self.set_status(AssistantStatus::Idle).await;
+    }
+
+    async fn handle_stt_done(&mut self, done: SttDone) {
+        let is_current = self
+            .active_stt
+            .as_ref()
+            .is_some_and(|(id, _)| *id == done.id);
+        if !is_current {
+            return;
+        }
+        self.active_stt = None;
+
+        match done.result {
+            Ok(transcript) => {
+                let text = transcript.trim();
+                if text.is_empty() {
+                    self.emit_notice(NoticeLevel::Info, "No speech detected.")
+                        .await;
+                    self.set_status(AssistantStatus::Idle).await;
+                } else {
+                    self.submit_text(text).await;
+                }
+            }
+            Err(VoiceError::Disabled) => {
+                self.emit_notice(NoticeLevel::Info, "Speech-to-text is disabled.")
+                    .await;
+                self.set_status(AssistantStatus::Idle).await;
+            }
+            Err(err) => {
+                self.emit_notice(NoticeLevel::Warning, format!("Voice transcription: {err}"))
+                    .await;
+                self.set_status(AssistantStatus::Idle).await;
+            }
         }
     }
 
@@ -392,7 +687,7 @@ impl WorkerState {
         let is_current = self
             .active_gen
             .as_ref()
-            .is_some_and(|(id, _)| *id == done.id);
+            .is_some_and(|(id, _, _)| *id == done.id);
         if !is_current {
             return;
         }
@@ -423,13 +718,15 @@ impl WorkerState {
                         .await;
                     } else {
                         self.push_chat(ChatEntry::new(Role::Assistant, text)).await;
+                        self.deps.voice.speak(text);
                     }
                     self.set_status(AssistantStatus::Idle).await;
                     return;
                 }
                 match parser::parse_response(&raw) {
                     Ok(ParsedResponse::Text(text)) => {
-                        self.push_chat(ChatEntry::new(Role::Assistant, text)).await;
+                        self.push_chat(ChatEntry::new(Role::Assistant, &text)).await;
+                        self.deps.voice.speak(&text);
                         self.set_status(AssistantStatus::Idle).await;
                     }
                     Ok(ParsedResponse::Action(action)) => {
@@ -595,7 +892,10 @@ pub fn spawn_worker(
     repaint: Repaint,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let (gen_done_tx, mut gen_done_rx) = mpsc::channel::<GenDone>(GEN_DONE_CAPACITY);
+    let (gen_done_tx, mut gen_done_rx) = mpsc::channel::<GenDone>(TASK_DONE_CAPACITY);
+    let (download_done_tx, mut download_done_rx) =
+        mpsc::channel::<DownloadDone>(TASK_DONE_CAPACITY);
+    let (stt_done_tx, mut stt_done_rx) = mpsc::channel::<SttDone>(TASK_DONE_CAPACITY);
     let history_path = deps.data_dir.join(HISTORY_FILE);
     let tool_log_path = deps.data_dir.join(TOOL_LOG_FILE);
 
@@ -604,12 +904,16 @@ pub fn spawn_worker(
         event_tx,
         repaint,
         gen_done_tx,
+        download_done_tx,
+        stt_done_tx,
         history_path,
         tool_log_path,
         history: Vec::new(),
         tool_log: Vec::new(),
         active_gen: None,
-        next_gen_id: 0,
+        active_download: None,
+        active_stt: None,
+        next_task_id: 0,
         pending_action: None,
         next_action_id: 0,
     };
@@ -633,6 +937,12 @@ pub fn spawn_worker(
                 Some(done) = gen_done_rx.recv() => {
                     state.handle_gen_done(done).await;
                 }
+                Some(done) = download_done_rx.recv() => {
+                    state.handle_download_done(done).await;
+                }
+                Some(done) = stt_done_rx.recv() => {
+                    state.handle_stt_done(done).await;
+                }
                 _ = reminder_ticker.tick() => {
                     state.check_reminders().await;
                 }
@@ -643,7 +953,8 @@ pub fn spawn_worker(
                 }
             }
         }
-        state.abort_generation().await;
+        state.abort_all_tasks().await;
+        state.deps.voice.stop_speaking();
         tracing::debug!("worker task stopped");
     })
 }
@@ -657,6 +968,8 @@ mod tests {
     use crate::tools::clipboard::{ClipboardReader, ClipboardText};
     use crate::tools::launcher::Launcher;
     use crate::tools::notes::NotesStore;
+    use crate::voice::stt::MockStt;
+    use crate::voice::tts::MockTts;
     use std::io;
     use url::Url;
 
@@ -685,18 +998,24 @@ mod tests {
         data_dir: PathBuf,
         cmd_tx: mpsc::Sender<UiCommand>,
         event_rx: mpsc::Receiver<WorkerEvent>,
+        tts: Arc<MockTts>,
         shutdown_tx: watch::Sender<bool>,
         handle: JoinHandle<()>,
     }
 
     impl TestHarness {
         async fn start() -> Self {
+            Self::start_with_stt("hello from mic").await
+        }
+
+        async fn start_with_stt(transcript: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let data_dir = dir.path().to_path_buf();
-            let cfg = AppConfig::default();
+            let mut cfg = AppConfig::default();
+            cfg.llm.provider = Provider::Mock;
             let whitelist = Arc::new(ToolWhitelist::from_config(&cfg.tools));
             let (client, _) =
-                LlmClient::from_config(&cfg.llm, whitelist.app_names()).unwrap();
+                LlmClient::from_config_with_dir(&cfg.llm, &data_dir, whitelist.app_names()).unwrap();
             let (_tel_tx, tel_rx) = watch::channel(None);
             let executor = Arc::new(Executor::new(
                 whitelist,
@@ -707,14 +1026,23 @@ mod tests {
                 cfg.tools.clipboard_max_chars,
             ));
 
+            let tts = Arc::new(MockTts::default());
+            let voice = VoiceController::with_engines(
+                Arc::new(MockStt::new(transcript)),
+                tts.clone(),
+                true,
+            );
+
             let (cmd_tx, cmd_rx) = mpsc::channel(32);
             let (event_tx, event_rx) = mpsc::channel(128);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             let handle = spawn_worker(
                 WorkerDeps {
+                    llm_cfg: cfg.llm.clone(),
                     client: Arc::new(client),
                     executor,
+                    voice,
                     data_dir: data_dir.clone(),
                     context_messages: cfg.llm.context_messages,
                     max_history: cfg.data.max_history,
@@ -732,6 +1060,7 @@ mod tests {
                 data_dir,
                 cmd_tx,
                 event_rx,
+                tts,
                 shutdown_tx,
                 handle,
             };
@@ -808,6 +1137,7 @@ mod tests {
             e,
             WorkerEvent::Chat(c) if c.role == Role::Assistant && c.content.contains("mock mode")
         )));
+        assert_eq!(h.tts.spoken.lock().unwrap().len(), 1);
 
         let history_path = h.data_dir.join(HISTORY_FILE);
         assert!(history_path.exists());
@@ -927,6 +1257,72 @@ mod tests {
 
         assert!(!h.data_dir.join(HISTORY_FILE).exists());
         assert!(!h.data_dir.join(TOOL_LOG_FILE).exists());
+
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn switch_provider_emits_provider_changed_and_model_state() {
+        let mut h = TestHarness::start().await;
+        h.cmd_tx
+            .send(UiCommand::SwitchProvider(Provider::Embedded))
+            .await
+            .unwrap();
+        let ev = h
+            .wait_for(|e| matches!(e, WorkerEvent::ProviderChanged { provider: Provider::Embedded, .. }))
+            .await;
+        let WorkerEvent::ProviderChanged { label, .. } = ev else {
+            unreachable!()
+        };
+        assert!(label.starts_with("built-in"));
+        h.wait_for(|e| matches!(e, WorkerEvent::ModelState(_))).await;
+
+        h.cmd_tx
+            .send(UiCommand::SwitchProvider(Provider::Mock))
+            .await
+            .unwrap();
+        h.wait_for(|e| matches!(e, WorkerEvent::ProviderChanged { provider: Provider::Mock, .. }))
+            .await;
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn voice_toggle_transcribes_and_submits_and_tts_toggle_mutes() {
+        let mut h = TestHarness::start_with_stt("hello via voice").await;
+
+        h.cmd_tx
+            .send(UiCommand::SetTtsEnabled(false))
+            .await
+            .unwrap();
+        h.wait_for(|e| matches!(e, WorkerEvent::TtsStateChanged(false)))
+            .await;
+
+        h.cmd_tx
+            .send(UiCommand::ToggleVoiceListening)
+            .await
+            .unwrap();
+        h.wait_for(|e| matches!(e, WorkerEvent::Status(AssistantStatus::Listening)))
+            .await;
+
+        h.cmd_tx
+            .send(UiCommand::ToggleVoiceListening)
+            .await
+            .unwrap();
+        let events = h
+            .wait_for_collect(|e| matches!(e, WorkerEvent::Status(AssistantStatus::Idle)))
+            .await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Status(AssistantStatus::Transcribing))));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Chat(c) if c.role == Role::User && c.content == "hello via voice"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Chat(c) if c.role == Role::Assistant
+        )));
+        assert!(h.tts.spoken.lock().unwrap().is_empty());
 
         h.stop().await;
     }

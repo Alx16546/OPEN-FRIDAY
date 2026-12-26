@@ -11,6 +11,11 @@ publish = false
 name = "open-friday"
 path = "src/main.rs"
 
+[features]
+default = ["embedded-llm", "voice-native"]
+embedded-llm = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+voice-native = []
+
 [dependencies]
 # GUI: native immediate-mode, OpenGL (glow) backend -> single small .exe, no webview.
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
@@ -18,8 +23,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 # Async runtime for networking, streaming, telemetry polling and background tasks.
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
-# HTTP client: rustls (ring provider, no aws-lc/cmake/nasm build deps) + streaming bodies.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2", "charset"] }
+# HTTP client: rustls (ring provider, no aws-lc/cmake/nasm build deps) + streaming & multipart.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "multipart", "http2", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
@@ -29,12 +34,18 @@ serde_json = "1.0.157"
 anyhow = "1.0.105"
 thiserror = "2.0.24"
 
-# Tools.
+# Tools & audio encoding.
 sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
 arboard = { version = "3.7.0", default-features = false }
 url = "2.5.9"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
 tempfile = "3.27.0"
+hound = "3.5.1"
+
+# Embedded pure-Rust local AI engine (optional via `embedded-llm`).
+candle-core = { version = "0.11.1", optional = true }
+candle-transformers = { version = "0.11.1", optional = true }
+tokenizers = { version = "1.0.1", features = ["regex"], optional = true }
 
 # Logging.
 tracing = "0.1.45"
@@ -47,6 +58,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+tray-icon = { version = "0.29.0", default-features = false }
+global-hotkey = "0.11.0"
+tts = { version = "0.26.3", default-features = false }
+cpal = "0.18.2"
 
 # Linux/macOS are only used for development & CI (unit tests); enable a windowing backend there.
 [target.'cfg(target_os = "linux")'.dependencies]

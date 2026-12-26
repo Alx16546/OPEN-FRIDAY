@@ -42,11 +42,13 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
-    /// Offline rule-based responder. Always available; used when no endpoint is configured.
-    #[default]
+    /// Built-in pure-Rust local AI engine (`candle` + GGUF). Zero external apps required.
+    #[serde(alias = "builtin", alias = "local")]
+    Embedded,
+    /// Offline rule-based responder. Always available for testing or ultra-lightweight fallback.
     Mock,
     /// Any OpenAI-compatible `/chat/completions` endpoint (OpenAI, LM Studio, vLLM, llama.cpp...).
     #[serde(alias = "openai_compatible")]
@@ -55,21 +57,100 @@ pub enum Provider {
     Ollama,
 }
 
+#[allow(clippy::derivable_impls)]
+impl Default for Provider {
+    fn default() -> Self {
+        #[cfg(feature = "embedded-llm")]
+        {
+            Provider::Embedded
+        }
+        #[cfg(not(feature = "embedded-llm"))]
+        {
+            Provider::Mock
+        }
+    }
+}
+
 impl Provider {
     pub fn default_base_url(self) -> &'static str {
         match self {
-            Provider::Mock => "",
+            Provider::Embedded | Provider::Mock => "",
             Provider::OpenAi => "https://api.openai.com/v1",
             Provider::Ollama => "http://localhost:11434",
         }
     }
 
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Provider::Embedded => "Built-in",
+            Provider::Ollama => "Ollama",
+            Provider::OpenAi => "OpenAI",
+            Provider::Mock => "Mock",
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "embedded" | "builtin" | "local" => Some(Provider::Embedded),
             "mock" => Some(Provider::Mock),
             "openai" | "open_ai" | "openai_compatible" => Some(Provider::OpenAi),
             "ollama" => Some(Provider::Ollama),
             _ => None,
+        }
+    }
+}
+
+/// Curated compact quantized models supported out of the box by the built-in engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EmbeddedPreset {
+    #[default]
+    #[serde(rename = "qwen2.5-0.5b")]
+    Qwen25_05b,
+    #[serde(rename = "qwen2.5-1.5b")]
+    Qwen25_15b,
+    #[serde(rename = "llama3.2-1b")]
+    Llama32_1b,
+}
+
+impl EmbeddedPreset {
+    pub fn id(self) -> &'static str {
+        match self {
+            EmbeddedPreset::Qwen25_05b => "qwen2.5-0.5b",
+            EmbeddedPreset::Qwen25_15b => "qwen2.5-1.5b",
+            EmbeddedPreset::Llama32_1b => "llama3.2-1b",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmbeddedLlmConfig {
+    pub preset: EmbeddedPreset,
+    /// Optional custom local `.gguf` model path (overrides `preset` download).
+    pub model_path: Option<PathBuf>,
+    /// Optional custom local `tokenizer.json` path (overrides `preset` download).
+    pub tokenizer_path: Option<PathBuf>,
+    /// Automatically download the preset weights & tokenizer on first use if missing.
+    pub auto_download: bool,
+    pub top_p: f64,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
+    pub max_context_tokens: usize,
+    pub seed: u64,
+}
+
+impl Default for EmbeddedLlmConfig {
+    fn default() -> Self {
+        Self {
+            preset: EmbeddedPreset::Qwen25_05b,
+            model_path: None,
+            tokenizer_path: None,
+            auto_download: true,
+            top_p: 0.9,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+            max_context_tokens: 2048,
+            seed: 42,
         }
     }
 }
@@ -81,6 +162,10 @@ pub struct LlmConfig {
     /// Empty string means "use the provider default".
     pub base_url: String,
     pub model: String,
+    /// Dedicated Ollama boost endpoint so live switching keeps both configs ready.
+    pub ollama_base_url: String,
+    /// Dedicated Ollama boost model name.
+    pub ollama_model: String,
     /// Inline API key. Prefer `api_key_env` so secrets stay out of files.
     pub api_key: Option<String>,
     /// Name of the environment variable holding the API key.
@@ -91,14 +176,18 @@ pub struct LlmConfig {
     pub request_timeout_secs: u64,
     /// Number of most recent chat entries sent as context.
     pub context_messages: usize,
+    /// Settings for the built-in pure-Rust local AI engine.
+    pub embedded: EmbeddedLlmConfig,
 }
 
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            provider: Provider::Mock,
+            provider: Provider::default(),
             base_url: String::new(),
             model: "gpt-4o-mini".to_owned(),
+            ollama_base_url: "http://localhost:11434".to_owned(),
+            ollama_model: "llama3.2".to_owned(),
             api_key: None,
             api_key_env: "OPENAI_API_KEY".to_owned(),
             temperature: 0.3,
@@ -106,19 +195,65 @@ impl Default for LlmConfig {
             connect_timeout_secs: 10,
             request_timeout_secs: 120,
             context_messages: 20,
+            embedded: EmbeddedLlmConfig::default(),
         }
     }
 }
 
 impl LlmConfig {
-    /// Base URL with provider fallback and without trailing slash.
+    /// Base URL for the currently selected provider (without trailing slash).
     pub fn effective_base_url(&self) -> String {
-        let raw = if self.base_url.trim().is_empty() {
-            self.provider.default_base_url()
-        } else {
-            self.base_url.trim()
+        self.effective_base_url_for(self.provider)
+    }
+
+    /// Base URL for a target provider, enabling live Power-Boost switching without losing settings.
+    pub fn effective_base_url_for(&self, provider: Provider) -> String {
+        let raw = match provider {
+            Provider::Embedded | Provider::Mock => "",
+            Provider::Ollama => {
+                if self.provider == Provider::Ollama && !self.base_url.trim().is_empty() {
+                    self.base_url.trim()
+                } else if !self.ollama_base_url.trim().is_empty() {
+                    self.ollama_base_url.trim()
+                } else {
+                    provider.default_base_url()
+                }
+            }
+            Provider::OpenAi => {
+                let b = self.base_url.trim();
+                let is_ollama_default = b.trim_end_matches('/') == "http://localhost:11434";
+                if !b.is_empty() && !(self.provider != Provider::OpenAi && is_ollama_default) {
+                    b
+                } else {
+                    provider.default_base_url()
+                }
+            }
         };
         raw.trim_end_matches('/').to_owned()
+    }
+
+    /// Model identifier for a target provider.
+    pub fn effective_model_for(&self, provider: Provider) -> String {
+        match provider {
+            Provider::Embedded => self.embedded.preset.id().to_owned(),
+            Provider::Mock => "mock".to_owned(),
+            Provider::Ollama => {
+                if self.provider == Provider::Ollama && !self.model.trim().is_empty() {
+                    self.model.trim().to_owned()
+                } else if !self.ollama_model.trim().is_empty() {
+                    self.ollama_model.trim().to_owned()
+                } else {
+                    "llama3.2".to_owned()
+                }
+            }
+            Provider::OpenAi => {
+                if !self.model.trim().is_empty() {
+                    self.model.trim().to_owned()
+                } else {
+                    "gpt-4o-mini".to_owned()
+                }
+            }
+        }
     }
 }
 
@@ -228,11 +363,72 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SttProvider {
+    #[default]
+    Auto,
+    WhisperApi,
+    Mock,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceConfig {
+    pub tts_enabled: bool,
+    pub tts_rate: f32,
+    pub tts_volume: f32,
+    pub stt_provider: SttProvider,
+    /// Optional OpenAI-compatible `/audio/transcriptions` endpoint. Empty derives from LLM config.
+    pub stt_url: String,
+    pub stt_model: String,
+    pub stt_language: Option<String>,
+    pub max_record_secs: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            tts_enabled: true,
+            tts_rate: 1.0,
+            tts_volume: 1.0,
+            stt_provider: SttProvider::Auto,
+            stt_url: String::new(),
+            stt_model: "whisper-1".to_owned(),
+            stt_language: None,
+            max_record_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrayConfig {
+    pub enabled: bool,
+    pub hotkey: String,
+    pub minimize_to_tray: bool,
+    pub start_minimized: bool,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: "Alt+Space".to_owned(),
+            minimize_to_tray: true,
+            start_minimized: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub llm: LlmConfig,
     pub telemetry: TelemetryConfig,
+    pub voice: VoiceConfig,
+    pub tray: TrayConfig,
     pub tools: ToolsConfig,
     pub data: DataConfig,
     pub ui: UiConfig,
@@ -277,7 +473,7 @@ impl AppConfig {
         if let Some(p) = non_empty("OPEN_FRIDAY_PROVIDER") {
             self.llm.provider = Provider::parse(&p).ok_or_else(|| {
                 ConfigError::Invalid(format!(
-                    "OPEN_FRIDAY_PROVIDER='{p}' is not one of: mock, openai, ollama"
+                    "OPEN_FRIDAY_PROVIDER='{p}' is not one of: embedded, mock, openai, ollama"
                 ))
             })?;
         }
@@ -306,7 +502,7 @@ impl AppConfig {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
 
         // LLM
-        if self.llm.provider != Provider::Mock {
+        if !matches!(self.llm.provider, Provider::Mock | Provider::Embedded) {
             let base = self.llm.effective_base_url();
             match url::Url::parse(&base) {
                 Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => {}
@@ -315,6 +511,37 @@ impl AppConfig {
             if self.llm.model.trim().is_empty() {
                 return invalid("llm.model must not be empty".to_owned());
             }
+        }
+        let ollama_url = self.llm.ollama_base_url.trim();
+        if !ollama_url.is_empty() {
+            match url::Url::parse(ollama_url) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => {}
+                _ => {
+                    return invalid(format!(
+                        "llm.ollama_base_url '{ollama_url}' must be an http(s) URL"
+                    ))
+                }
+            }
+        }
+        // Embedded LLM parameters
+        let emb = &self.llm.embedded;
+        if !(0.05..=1.0).contains(&emb.top_p) {
+            return invalid(format!(
+                "llm.embedded.top_p must be within 0.05–1.0 (got {})",
+                emb.top_p
+            ));
+        }
+        if !(1.0..=2.0).contains(&emb.repeat_penalty) {
+            return invalid(format!(
+                "llm.embedded.repeat_penalty must be within 1.0–2.0 (got {})",
+                emb.repeat_penalty
+            ));
+        }
+        if emb.repeat_last_n > 512 {
+            return invalid("llm.embedded.repeat_last_n must be within 0–512".to_owned());
+        }
+        if !(256..=16_384).contains(&emb.max_context_tokens) {
+            return invalid("llm.embedded.max_context_tokens must be within 256–16384".to_owned());
         }
         if !(0.0..=2.0).contains(&self.llm.temperature) {
             return invalid(format!(
@@ -349,6 +576,36 @@ impl AppConfig {
                 "telemetry.interval_ms must be within 500–10000 (got {})",
                 self.telemetry.interval_ms
             ));
+        }
+
+        // Voice
+        if !(0.5..=2.0).contains(&self.voice.tts_rate) {
+            return invalid(format!(
+                "voice.tts_rate must be within 0.5–2.0 (got {})",
+                self.voice.tts_rate
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.voice.tts_volume) {
+            return invalid(format!(
+                "voice.tts_volume must be within 0.0–1.0 (got {})",
+                self.voice.tts_volume
+            ));
+        }
+        let stt_url = self.voice.stt_url.trim();
+        if !stt_url.is_empty() {
+            match url::Url::parse(stt_url) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => {}
+                _ => return invalid(format!("voice.stt_url '{stt_url}' must be an http(s) URL")),
+            }
+        }
+        if !(2..=120).contains(&self.voice.max_record_secs) {
+            return invalid("voice.max_record_secs must be within 2–120".to_owned());
+        }
+
+        // Tray
+        if self.tray.enabled {
+            crate::tray::HotkeySpec::parse(&self.tray.hotkey)
+                .map_err(|e| ConfigError::Invalid(format!("tray.hotkey: {e}")))?;
         }
 
         // Tools
@@ -544,6 +801,9 @@ mod tests {
     fn defaults_are_valid_and_offline() {
         let mut cfg = AppConfig::default();
         cfg.validate().unwrap();
+        #[cfg(feature = "embedded-llm")]
+        assert_eq!(cfg.llm.provider, Provider::Embedded);
+        #[cfg(not(feature = "embedded-llm"))]
         assert_eq!(cfg.llm.provider, Provider::Mock);
         assert!(cfg.tools.apps.contains_key("notepad"));
         assert_eq!(cfg.telemetry.interval_ms, 1500);
@@ -554,6 +814,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_with(no_env, Some(dir.path()), None).unwrap();
         assert!(loaded.source.is_none());
+        #[cfg(feature = "embedded-llm")]
+        assert_eq!(loaded.config.llm.provider, Provider::Embedded);
+        #[cfg(not(feature = "embedded-llm"))]
         assert_eq!(loaded.config.llm.provider, Provider::Mock);
         assert_eq!(loaded.data_dir, dir.path().join("data"));
     }
@@ -712,5 +975,68 @@ mod tests {
         let mut cfg = AppConfig::from_json_str(text, Path::new("config.example.json")).unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.tools.apps.is_empty());
+        assert_eq!(cfg.llm.provider, Provider::Embedded);
+    }
+
+    #[test]
+    fn embedded_env_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = load_with(
+            env_map(&[("OPEN_FRIDAY_PROVIDER", "embedded")]),
+            Some(dir.path()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.config.llm.provider, Provider::Embedded);
+        assert_eq!(
+            loaded.config.llm.effective_base_url_for(Provider::Ollama),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            loaded.config.llm.effective_base_url_for(Provider::OpenAi),
+            "https://api.openai.com/v1"
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.embedded.top_p = 1.5;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.embedded.repeat_penalty = 0.5;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.embedded.max_context_tokens = 128;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.ollama_base_url = "ftp://localhost:11434".to_owned();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn voice_and_tray_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.voice.tts_rate = 3.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.tts_volume = -0.1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.stt_url = "file:///tmp/x".to_owned();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.max_record_secs = 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.tray.hotkey = "Space".to_owned();
+        assert!(cfg.validate().is_err());
+
+        cfg.tray.enabled = false;
+        assert!(cfg.validate().is_ok());
     }
 }

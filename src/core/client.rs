@@ -1,6 +1,7 @@
 //! Streaming LLM client.
 //!
 //! Backends:
+//! * **Embedded (Built-in)** — pure-Rust in-process GGUF inference (`candle` + `tokenizers`).
 //! * **OpenAI-compatible** — `POST {base}/chat/completions` with `stream: true` (SSE).
 //! * **Ollama** — `POST {base}/api/chat` with `stream: true` (NDJSON).
 //! * **Mock** — offline, deterministic responder that exercises the full tool pipeline. Used
@@ -9,6 +10,9 @@
 //! Tokens are forwarded through a bounded `mpsc` channel as they arrive; the full reply is
 //! returned at the end for strict parsing.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -18,10 +22,11 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::config::{LlmConfig, Provider};
+use crate::core::embedded::{EmbeddedEngine, ModelStateCallback};
 use crate::core::parser::{AssistantAction, StatsKind};
 
 /// Upper bound on a single reply to protect memory against runaway streams.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Prefix of the synthetic message that carries tool output back to the model.
 pub const TOOL_RESULT_PREFIX: &str = "[TOOL RESULT]";
 
@@ -37,6 +42,11 @@ pub enum ClientError {
     Api(String),
     #[error("malformed stream data: {0}")]
     Protocol(String),
+    #[error("built-in model not ready: {0}")]
+    ModelNotReady(String),
+    #[cfg_attr(not(feature = "embedded-llm"), allow(dead_code))]
+    #[error("local inference error: {0}")]
+    Inference(String),
     #[error("response exceeded {MAX_RESPONSE_BYTES} bytes")]
     TooLarge,
     #[error("generation cancelled")]
@@ -80,6 +90,7 @@ impl ChatMessage {
 }
 
 enum Backend {
+    Embedded(Arc<EmbeddedEngine>),
     OpenAi {
         http: reqwest::Client,
         url: String,
@@ -95,6 +106,7 @@ enum Backend {
 }
 
 pub struct LlmClient {
+    provider: Provider,
     backend: Backend,
     model: String,
     temperature: f32,
@@ -103,9 +115,33 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
-    /// Build a client from config. Returns an optional warning (e.g. fell back to mock).
-    pub fn from_config(cfg: &LlmConfig, apps: Vec<String>) -> Result<(Self, Option<String>), ClientError> {
-        let base = cfg.effective_base_url();
+    /// Build a client from config using `./data` as the default model cache directory.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn from_config(
+        cfg: &LlmConfig,
+        apps: Vec<String>,
+    ) -> Result<(Self, Option<String>), ClientError> {
+        Self::from_config_with_dir(cfg, Path::new("data"), apps)
+    }
+
+    /// Build a client from config with an explicit data directory for embedded model weights.
+    pub fn from_config_with_dir(
+        cfg: &LlmConfig,
+        data_dir: &Path,
+        apps: Vec<String>,
+    ) -> Result<(Self, Option<String>), ClientError> {
+        Self::for_provider(cfg, cfg.provider, data_dir, apps)
+    }
+
+    /// Build a client targeting a specific provider (enables live Power-Boost switching).
+    pub fn for_provider(
+        cfg: &LlmConfig,
+        target: Provider,
+        data_dir: &Path,
+        apps: Vec<String>,
+    ) -> Result<(Self, Option<String>), ClientError> {
+        let base = cfg.effective_base_url_for(target);
+        let model = cfg.effective_model_for(target);
         let build_http = || {
             // `ring` is intentionally used instead of `aws-lc-rs` to avoid cmake/NASM on Windows.
             #[allow(deprecated)]
@@ -118,7 +154,14 @@ impl LlmClient {
                 .map_err(|e| ClientError::Build(e.to_string()))
         };
         let mut warning = None;
-        let backend = match cfg.provider {
+        let mut effective_provider = target;
+        let backend = match target {
+            Provider::Embedded => Backend::Embedded(Arc::new(EmbeddedEngine::new(
+                cfg.embedded.clone(),
+                PathBuf::from(data_dir),
+                cfg.max_tokens,
+                cfg.temperature,
+            ))),
             Provider::Mock => Backend::Mock { apps },
             Provider::Ollama => Backend::Ollama {
                 http: build_http()?,
@@ -130,6 +173,7 @@ impl LlmClient {
                         "No API key found for {base} (set {} or OPEN_FRIDAY_API_KEY). Running in offline mock mode.",
                         cfg.api_key_env
                     ));
+                    effective_provider = Provider::Mock;
                     Backend::Mock { apps }
                 } else {
                     Backend::OpenAi {
@@ -141,14 +185,16 @@ impl LlmClient {
             }
         };
         let label = match &backend {
+            Backend::Embedded(engine) => engine.label().to_owned(),
             Backend::Mock { .. } => "mock · offline".to_owned(),
-            Backend::OpenAi { .. } => format!("openai · {}", cfg.model),
-            Backend::Ollama { .. } => format!("ollama · {}", cfg.model),
+            Backend::OpenAi { .. } => format!("openai · {model}"),
+            Backend::Ollama { .. } => format!("ollama · {model}"),
         };
         Ok((
             Self {
+                provider: effective_provider,
                 backend,
-                model: cfg.model.clone(),
+                model,
                 temperature: cfg.temperature,
                 max_tokens: cfg.max_tokens,
                 label,
@@ -157,19 +203,38 @@ impl LlmClient {
         ))
     }
 
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+
+    pub fn embedded(&self) -> Option<&Arc<EmbeddedEngine>> {
+        match &self.backend {
+            Backend::Embedded(engine) => Some(engine),
+            _ => None,
+        }
+    }
+
     /// Short label for the HUD (`provider · model`).
     pub fn label(&self) -> &str {
         &self.label
     }
 
     /// Stream a chat completion. Each text delta is sent on `deltas`; the full text is returned.
-    /// If the delta receiver is dropped the request is abandoned with [`ClientError::Cancelled`].
+    /// Setting `cancel` or dropping the delta receiver stops generation with
+    /// [`ClientError::Cancelled`].
     pub async fn stream_chat(
         &self,
         messages: &[ChatMessage],
         deltas: &mpsc::Sender<String>,
+        cancel: Arc<AtomicBool>,
+        on_model_state: ModelStateCallback,
     ) -> Result<String, ClientError> {
         match &self.backend {
+            Backend::Embedded(engine) => {
+                engine
+                    .stream_chat(messages, deltas, cancel, on_model_state)
+                    .await
+            }
             Backend::OpenAi { http, url, api_key } => {
                 let body = serde_json::json!({
                     "model": self.model,
@@ -199,6 +264,9 @@ impl LlmClient {
                 let reply = mock_reply(messages, apps);
                 let mut out = String::new();
                 for chunk in chunk_for_streaming(&reply) {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(ClientError::Cancelled);
+                    }
                     tokio::time::sleep(Duration::from_millis(12)).await;
                     out.push_str(&chunk);
                     deltas.send(chunk).await.map_err(|_| ClientError::Cancelled)?;
@@ -647,12 +715,21 @@ mod tests {
 
     #[tokio::test]
     async fn mock_backend_streams_full_reply() {
-        let cfg = LlmConfig::default();
+        let cfg = LlmConfig {
+            provider: Provider::Mock,
+            ..LlmConfig::default()
+        };
         let (client, warning) = LlmClient::from_config(&cfg, vec!["notepad".into()]).unwrap();
         assert!(warning.is_none());
         let (tx, mut rx) = mpsc::channel(256);
+        let cancel = Arc::new(AtomicBool::new(false));
         let full = client
-            .stream_chat(&[ChatMessage::new(ChatRole::User, "open notepad")], &tx)
+            .stream_chat(
+                &[ChatMessage::new(ChatRole::User, "open notepad")],
+                &tx,
+                cancel,
+                Arc::new(|_| {}),
+            )
             .await
             .unwrap();
         drop(tx);

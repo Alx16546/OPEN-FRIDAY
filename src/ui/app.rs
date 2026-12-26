@@ -1,7 +1,7 @@
 //! Main HUD window (`eframe::App`).
 //!
-//! Strictly non-blocking: `logic()` drains background channels using `try_recv()` only and
-//! user actions dispatch via `try_send()`.
+//! Strictly non-blocking: `logic()` drains background, telemetry, and tray channels using
+//! `try_recv()` only and user actions dispatch via `try_send()`.
 
 use std::collections::VecDeque;
 
@@ -13,11 +13,13 @@ use eframe::egui::{
 };
 use tokio::sync::{mpsc, watch};
 
+use crate::config::Provider;
 use crate::core::messages::{
-    AssistantStatus, ChatEntry, Notice, NoticeLevel, PendingAction, Role, ToolLogEntry,
-    ToolStatus, UiCommand, WorkerEvent,
+    AssistantStatus, ChatEntry, ModelState, Notice, NoticeLevel, PendingAction, Role,
+    ToolLogEntry, ToolStatus, UiCommand, WorkerEvent,
 };
 use crate::tools::telemetry::{format_bytes, format_rate, format_uptime, TelemetrySnapshot};
+use crate::tray::{TrayController, TrayEvent};
 use crate::ui::indicator;
 use crate::ui::theme::Palette;
 
@@ -34,10 +36,20 @@ pub struct HudApp {
     cmd_tx: mpsc::Sender<UiCommand>,
     event_rx: mpsc::Receiver<WorkerEvent>,
     telemetry_rx: mpsc::Receiver<TelemetrySnapshot>,
+    tray_rx: mpsc::Receiver<TrayEvent>,
+    tray: Option<TrayController>,
     shutdown_tx: watch::Sender<bool>,
     palette: Palette,
+    active_provider: Provider,
     provider_label: String,
+    model_state: Option<ModelState>,
+    audio_level: f32,
+    tts_enabled: bool,
     always_on_top: bool,
+    minimize_to_tray: bool,
+    hud_visible: bool,
+    allow_close: bool,
+    hotkey_label: String,
     status: AssistantStatus,
     chat: Vec<ChatEntry>,
     tool_log: Vec<ToolLogEntry>,
@@ -51,7 +63,6 @@ pub struct HudApp {
     active_tab: FeedTab,
     confirm_wipe: bool,
     quick_apps: Vec<String>,
-    ptt_armed: bool,
 }
 
 impl HudApp {
@@ -60,20 +71,38 @@ impl HudApp {
         cmd_tx: mpsc::Sender<UiCommand>,
         event_rx: mpsc::Receiver<WorkerEvent>,
         telemetry_rx: mpsc::Receiver<TelemetrySnapshot>,
+        tray_rx: mpsc::Receiver<TrayEvent>,
+        tray: Option<TrayController>,
         shutdown_tx: watch::Sender<bool>,
+        active_provider: Provider,
         provider_label: String,
+        tts_enabled: bool,
         opacity: f32,
         always_on_top: bool,
+        minimize_to_tray: bool,
+        start_minimized: bool,
+        hotkey_label: String,
         quick_apps: Vec<String>,
     ) -> Self {
+        let hud_visible = !(start_minimized && tray.is_some());
         Self {
             cmd_tx,
             event_rx,
             telemetry_rx,
+            tray_rx,
+            tray,
             shutdown_tx,
             palette: Palette::from_opacity(opacity),
+            active_provider,
             provider_label,
+            model_state: None,
+            audio_level: 0.0,
+            tts_enabled,
             always_on_top,
+            minimize_to_tray,
+            hud_visible,
+            allow_close: false,
+            hotkey_label,
             status: AssistantStatus::Idle,
             chat: Vec::new(),
             tool_log: Vec::new(),
@@ -83,11 +112,62 @@ impl HudApp {
             telemetry: None,
             cpu_history: VecDeque::with_capacity(CPU_HISTORY_LEN),
             input: String::new(),
-            focus_input: true,
+            focus_input: hud_visible,
             active_tab: FeedTab::Chat,
             confirm_wipe: false,
             quick_apps,
-            ptt_armed: false,
+        }
+    }
+
+    fn show_hud(&mut self, ctx: &egui::Context) {
+        self.hud_visible = true;
+        self.focus_input = true;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn hide_hud(&mut self, ctx: &egui::Context) {
+        self.hud_visible = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn drain_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.tray_rx.try_recv() {
+            match ev {
+                TrayEvent::ToggleHud => {
+                    if self.hud_visible {
+                        self.hide_hud(ctx);
+                    } else {
+                        self.show_hud(ctx);
+                    }
+                }
+                TrayEvent::ShowHud => self.show_hud(ctx),
+                TrayEvent::HideHud => self.hide_hud(ctx),
+                TrayEvent::ToggleAlwaysOnTop => {
+                    self.always_on_top = !self.always_on_top;
+                    let level = if self.always_on_top {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    };
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                }
+                TrayEvent::Quit => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+
+        if self.minimize_to_tray
+            && self.tray.is_some()
+            && !self.allow_close
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide_hud(ctx);
         }
     }
 
@@ -100,6 +180,9 @@ impl HudApp {
                 }
                 WorkerEvent::Status(status) => {
                     self.status = status;
+                    if status != AssistantStatus::Listening {
+                        self.audio_level = 0.0;
+                    }
                 }
                 WorkerEvent::StreamStarted => {
                     self.streaming = Some(String::new());
@@ -142,6 +225,22 @@ impl HudApp {
                 }
                 WorkerEvent::Notice(notice) => {
                     self.push_notice(notice);
+                }
+                WorkerEvent::ProviderChanged { provider, label } => {
+                    self.active_provider = provider;
+                    self.provider_label = label;
+                    if provider != Provider::Embedded {
+                        self.model_state = None;
+                    }
+                }
+                WorkerEvent::ModelState(state) => {
+                    self.model_state = Some(state);
+                }
+                WorkerEvent::AudioLevel(level) => {
+                    self.audio_level = level.clamp(0.0, 1.0);
+                }
+                WorkerEvent::TtsStateChanged(enabled) => {
+                    self.tts_enabled = enabled;
                 }
             }
         }
@@ -207,7 +306,7 @@ impl HudApp {
 
         Panel::top("hud_header").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
-                indicator::paint_status_orb(ui, &p, self.status, 30.0);
+                indicator::paint_status_orb(ui, &p, self.status, self.audio_level, 30.0);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -230,7 +329,8 @@ impl HudApp {
                 });
 
                 // Reserve draggable space between brand cluster and window controls.
-                let drag_width = (ui.available_width() - 360.0).max(24.0);
+                let controls_reserve = if self.tray.is_some() { 445.0 } else { 400.0 };
+                let drag_width = (ui.available_width() - controls_reserve).max(16.0);
                 let (_drag_rect, drag_resp) =
                     ui.allocate_exact_size(Vec2::new(drag_width, 28.0), Sense::click_and_drag());
                 if drag_resp.drag_started() {
@@ -245,7 +345,11 @@ impl HudApp {
                             Button::new(RichText::new("×").size(14.0).color(p.accent_red))
                                 .min_size(Vec2::new(26.0, 24.0)),
                         )
-                        .on_hover_text("Close OPEN FRIDAY")
+                        .on_hover_text(if self.minimize_to_tray && self.tray.is_some() {
+                            "Hide to system tray"
+                        } else {
+                            "Close OPEN FRIDAY"
+                        })
                         .clicked()
                     {
                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -261,6 +365,22 @@ impl HudApp {
                     {
                         ui.ctx()
                             .send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+
+                    if self.tray.is_some()
+                        && ui
+                            .add(
+                                Button::new(RichText::new("Hide").size(10.0).color(p.text_muted))
+                                    .min_size(Vec2::new(38.0, 24.0)),
+                            )
+                            .on_hover_text(format!(
+                                "Hide to tray (restore with {})",
+                                self.hotkey_label
+                            ))
+                            .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.hide_hud(&ctx);
                     }
 
                     let pin_color = if self.always_on_top {
@@ -292,6 +412,35 @@ impl HudApp {
                         };
                         ui.ctx()
                             .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                    }
+
+                    let tts_color = if self.tts_enabled {
+                        p.accent_mint
+                    } else {
+                        p.text_muted
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new("TTS").size(10.0).color(tts_color))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if self.tts_enabled {
+                                        p.accent_mint
+                                    } else {
+                                        p.border_subtle
+                                    },
+                                ))
+                                .min_size(Vec2::new(34.0, 24.0)),
+                        )
+                        .on_hover_text(if self.tts_enabled {
+                            "Voice replies enabled (click to mute)"
+                        } else {
+                            "Voice replies muted (click to enable)"
+                        })
+                        .clicked()
+                    {
+                        let next = !self.tts_enabled;
+                        self.send_command(UiCommand::SetTtsEnabled(next));
                     }
 
                     if self.confirm_wipe {
@@ -348,7 +497,7 @@ impl HudApp {
             .stroke(Stroke::new(1.0, p.border_subtle));
 
         Panel::right("hud_telemetry")
-            .exact_size(255.0)
+            .exact_size(258.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(frame)
@@ -556,6 +705,17 @@ impl HudApp {
                             });
                         }
 
+                        // AI Engine switcher card (Built-in default + Ollama/OpenAI Power Boost).
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("AI ENGINE")
+                                .strong()
+                                .size(11.0)
+                                .color(p.accent_cyan),
+                        );
+                        ui.add_space(4.0);
+                        self.render_engine_card(ui);
+
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new("QUICK ACTIONS")
@@ -604,6 +764,176 @@ impl HudApp {
             });
     }
 
+    fn render_engine_card(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let mut switch_to: Option<Provider> = None;
+        let mut action_cmd: Option<UiCommand> = None;
+
+        metric_card(ui, &p, |ui| {
+            let cell_w = ((ui.available_width() - 6.0) * 0.5).max(70.0);
+            ui.horizontal(|ui| {
+                if engine_pill(
+                    ui,
+                    &p,
+                    "Built-in",
+                    self.active_provider == Provider::Embedded,
+                    cell_w,
+                ) {
+                    switch_to = Some(Provider::Embedded);
+                }
+                if engine_pill(
+                    ui,
+                    &p,
+                    "Ollama ⚡",
+                    self.active_provider == Provider::Ollama,
+                    cell_w,
+                ) {
+                    switch_to = Some(Provider::Ollama);
+                }
+            });
+            ui.horizontal(|ui| {
+                if engine_pill(
+                    ui,
+                    &p,
+                    "OpenAI ⚡",
+                    self.active_provider == Provider::OpenAi,
+                    cell_w,
+                ) {
+                    switch_to = Some(Provider::OpenAi);
+                }
+                if engine_pill(
+                    ui,
+                    &p,
+                    "Mock",
+                    self.active_provider == Provider::Mock,
+                    cell_w,
+                ) {
+                    switch_to = Some(Provider::Mock);
+                }
+            });
+
+            if self.active_provider == Provider::Embedded {
+                if let Some(state) = self.model_state.clone() {
+                    ui.add_space(4.0);
+                    match state {
+                        ModelState::NotDownloaded { preset, size_mb } => {
+                            ui.label(
+                                RichText::new(format!("{preset} · not downloaded (~{size_mb} MB)"))
+                                    .size(10.0)
+                                    .color(p.accent_amber),
+                            );
+                            if ui
+                                .add_sized(
+                                    Vec2::new(ui.available_width(), 24.0),
+                                    Button::new(
+                                        RichText::new("Download AI")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(8, 16, 24)),
+                                    )
+                                    .fill(p.accent_cyan),
+                                )
+                                .clicked()
+                            {
+                                action_cmd = Some(UiCommand::DownloadEmbeddedModel);
+                            }
+                        }
+                        ModelState::Downloading {
+                            file,
+                            downloaded_bytes,
+                            total_bytes,
+                        } => {
+                            let frac = total_bytes
+                                .filter(|&t| t > 0)
+                                .map_or(0.15, |t| downloaded_bytes as f32 / t as f32);
+                            let total_txt = total_bytes
+                                .map_or("…".to_owned(), format_bytes);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Downloading {file}: {} / {total_txt}",
+                                    format_bytes(downloaded_bytes)
+                                ))
+                                .monospace()
+                                .size(9.5)
+                                .color(p.accent_cyan),
+                            );
+                            paint_progress_bar(ui, frac, p.accent_cyan);
+                            if ui
+                                .add_sized(
+                                    Vec2::new(ui.available_width(), 22.0),
+                                    Button::new(
+                                        RichText::new("Cancel download")
+                                            .size(10.5)
+                                            .color(p.accent_amber),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                action_cmd = Some(UiCommand::Cancel);
+                            }
+                        }
+                        ModelState::Cached { preset } => {
+                            ui.label(
+                                RichText::new(format!("{preset} · cached (loads on first chat)"))
+                                    .size(10.0)
+                                    .color(p.accent_mint),
+                            );
+                        }
+                        ModelState::Loading { preset } => {
+                            ui.label(
+                                RichText::new(format!("Loading {preset} into RAM…"))
+                                    .size(10.0)
+                                    .color(p.accent_cyan),
+                            );
+                        }
+                        ModelState::Ready { preset, arch } => {
+                            ui.label(
+                                RichText::new(format!("{preset} · ready ({arch})"))
+                                    .size(10.0)
+                                    .color(p.accent_mint),
+                            );
+                            if ui
+                                .add_sized(
+                                    Vec2::new(ui.available_width(), 22.0),
+                                    Button::new(
+                                        RichText::new("Unload RAM")
+                                            .size(10.5)
+                                            .color(p.text_muted),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                action_cmd = Some(UiCommand::UnloadEmbeddedModel);
+                            }
+                        }
+                        ModelState::Unavailable(reason) => {
+                            ui.label(
+                                RichText::new(reason)
+                                    .size(9.5)
+                                    .color(p.accent_amber),
+                            );
+                        }
+                    }
+                }
+            } else if matches!(self.active_provider, Provider::Ollama | Provider::OpenAi) {
+                ui.label(
+                    RichText::new("Power Boost active · external endpoint")
+                        .size(9.5)
+                        .color(p.text_muted),
+                );
+            }
+        });
+
+        if let Some(target) = switch_to {
+            if target != self.active_provider {
+                self.send_command(UiCommand::SwitchProvider(target));
+            }
+        }
+        if let Some(cmd) = action_cmd {
+            self.send_command(cmd);
+        }
+    }
+
     fn render_input_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
         let frame = Frame::NONE
@@ -618,42 +948,62 @@ impl HudApp {
             });
 
         Panel::bottom("hud_input").frame(frame).show(ui, |ui| {
+            let listening = self.status == AssistantStatus::Listening;
             let busy = matches!(
                 self.status,
                 AssistantStatus::Thinking
                     | AssistantStatus::Streaming
                     | AssistantStatus::Executing
+                    | AssistantStatus::Downloading
+                    | AssistantStatus::Transcribing
             );
 
+            if listening {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("MIC LIVE")
+                            .strong()
+                            .size(9.5)
+                            .color(p.accent_mint),
+                    );
+                    paint_progress_bar(ui, self.audio_level.max(0.05), p.accent_mint);
+                });
+                ui.add_space(4.0);
+            }
+
             ui.horizontal(|ui| {
-                let ptt_color = if self.ptt_armed {
-                    p.accent_amber
+                let ptt_label = if listening { "REC" } else { "PTT" };
+                let ptt_color = if listening {
+                    Color32::from_rgb(8, 22, 16)
                 } else {
                     p.text_muted
                 };
+                let ptt_btn = Button::new(RichText::new(ptt_label).strong().size(11.0).color(ptt_color))
+                    .fill(if listening {
+                        p.accent_mint
+                    } else {
+                        Color32::from_rgba_unmultiplied(22, 33, 54, 195)
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if listening {
+                            p.accent_mint
+                        } else {
+                            p.border_subtle
+                        },
+                    ))
+                    .min_size(Vec2::new(46.0, 32.0));
+
                 if ui
-                    .add(
-                        Button::new(RichText::new("PTT").size(11.0).color(ptt_color))
-                            .stroke(Stroke::new(
-                                1.0,
-                                if self.ptt_armed {
-                                    p.accent_amber
-                                } else {
-                                    p.border_subtle
-                                },
-                            ))
-                            .min_size(Vec2::new(42.0, 32.0)),
-                    )
-                    .on_hover_text("Push-to-talk (voice module enabled in Phase 2)")
+                    .add(ptt_btn)
+                    .on_hover_text(if listening {
+                        "Click to stop recording and transcribe"
+                    } else {
+                        "Push-to-talk: click to start listening"
+                    })
                     .clicked()
                 {
-                    self.ptt_armed = !self.ptt_armed;
-                    if self.ptt_armed {
-                        self.push_notice(Notice::new(
-                            NoticeLevel::Info,
-                            "Push-to-talk UI is ready; voice STT/TTS (src/voice/) arrives in Phase 2.",
-                        ));
-                    }
+                    self.send_command(UiCommand::ToggleVoiceListening);
                 }
 
                 let input_box = Frame::NONE
@@ -745,12 +1095,15 @@ impl HudApp {
                                 accent.b(),
                                 24,
                             ))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(
-                                accent.r(),
-                                accent.g(),
-                                accent.b(),
-                                130,
-                            )))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    130,
+                                ),
+                            ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
@@ -881,7 +1234,7 @@ impl HudApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Type a message below or use the quick actions on the right. Examples:",
+                                    "Type a message, click PTT to speak, or switch AI engines on the right (Built-in local AI runs with no Ollama/OpenAI required).",
                                 )
                                 .size(12.5)
                                 .color(p.text_muted),
@@ -1032,7 +1385,8 @@ impl HudApp {
 }
 
 impl eframe::App for HudApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_tray(ctx);
         self.drain_channels();
     }
 
@@ -1067,7 +1421,11 @@ impl eframe::App for HudApp {
 fn status_pill(ui: &mut egui::Ui, p: &Palette, status: AssistantStatus) {
     let color = match status {
         AssistantStatus::Idle => p.accent_mint,
-        AssistantStatus::Thinking | AssistantStatus::Streaming => p.accent_cyan,
+        AssistantStatus::Listening => p.accent_mint,
+        AssistantStatus::Transcribing
+        | AssistantStatus::Downloading
+        | AssistantStatus::Thinking
+        | AssistantStatus::Streaming => p.accent_cyan,
         AssistantStatus::Executing | AssistantStatus::AwaitingConfirmation => p.accent_amber,
     };
     Frame::NONE
@@ -1107,6 +1465,28 @@ fn tab_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> bool
             },
         ))
         .min_size(Vec2::new(50.0, 24.0));
+    ui.add(btn).clicked()
+}
+
+fn engine_pill(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool, width: f32) -> bool {
+    let text = RichText::new(label)
+        .size(10.5)
+        .color(if active { p.accent_cyan } else { p.text_muted });
+    let btn = Button::new(text)
+        .fill(if active {
+            Color32::from_rgba_unmultiplied(22, 50, 74, 230)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 22, 36, 180)
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                p.accent_cyan
+            } else {
+                p.border_subtle
+            },
+        ))
+        .min_size(Vec2::new(width, 24.0));
     ui.add(btn).clicked()
 }
 
@@ -1179,17 +1559,19 @@ fn render_chat_card(ui: &mut egui::Ui, p: &Palette, entry: &ChatEntry) {
         Role::User => ("YOU", p.bg_card_user, p.accent_cyan),
         Role::Assistant => ("FRIDAY", p.bg_card, p.accent_mint),
         Role::Tool => ("TOOL", p.bg_card_tool, p.accent_mint),
-        Role::System => ("SYSTEM", Color32::from_rgba_unmultiplied(32, 28, 22, 185), p.accent_amber),
+        Role::System => (
+            "SYSTEM",
+            Color32::from_rgba_unmultiplied(32, 28, 22, 185),
+            p.accent_amber,
+        ),
     };
     let ts = entry.timestamp.with_timezone(&Local).format("%H:%M");
     Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(
-            accent.r(),
-            accent.g(),
-            accent.b(),
-            52,
-        )))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52),
+        ))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {

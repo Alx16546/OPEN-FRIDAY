@@ -1,4 +1,4 @@
-//! OPEN FRIDAY — native, low-footprint Windows desktop AI assistant (Phase 1).
+//! OPEN FRIDAY — native, low-footprint Windows desktop AI assistant (Phase 2 + Embedded AI).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -6,7 +6,9 @@ mod config;
 mod core;
 mod storage;
 mod tools;
+mod tray;
 mod ui;
+mod voice;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,8 +27,10 @@ use crate::tools::clipboard::SystemClipboard;
 use crate::tools::launcher::SystemLauncher;
 use crate::tools::notes::NotesStore;
 use crate::tools::telemetry::{self, Repaint, TelemetrySnapshot};
+use crate::tray::TrayController;
 use crate::ui::app::HudApp;
 use crate::ui::theme;
+use crate::voice::VoiceController;
 
 const CMD_CHANNEL_CAP: usize = 64;
 const EVENT_CHANNEL_CAP: usize = 256;
@@ -106,9 +110,14 @@ fn run() -> anyhow::Result<()> {
     ));
 
     let (client, client_warning) =
-        LlmClient::from_config(&cfg.llm, app_names.clone()).context("failed to build LLM client")?;
+        LlmClient::from_config_with_dir(&cfg.llm, &data_dir, app_names.clone())
+            .context("failed to build LLM client")?;
+    let active_provider = client.provider();
     let provider_label = client.label().to_owned();
     let client = Arc::new(client);
+
+    let (voice, voice_warnings) = VoiceController::from_config(&cfg.voice, &cfg.llm);
+    let tts_enabled = voice.tts_enabled();
 
     let mut initial_notices = Vec::new();
     match &loaded.source {
@@ -118,21 +127,30 @@ fn run() -> anyhow::Result<()> {
         )),
         None => initial_notices.push(Notice::new(
             NoticeLevel::Info,
-            "No config.json found; using safe offline defaults.",
+            format!(
+                "No config.json found; starting with {} engine ({provider_label}).",
+                active_provider.display_name()
+            ),
         )),
     }
     if let Some(warning) = client_warning {
         initial_notices.push(Notice::new(NoticeLevel::Warning, warning));
     }
+    for warning in voice_warnings {
+        initial_notices.push(Notice::new(NoticeLevel::Info, warning));
+    }
 
     let mut viewport = ViewportBuilder::default()
         .with_title("OPEN FRIDAY")
         .with_inner_size(Vec2::new(cfg.ui.width, cfg.ui.height))
-        .with_min_inner_size(Vec2::new(680.0, 440.0))
+        .with_min_inner_size(Vec2::new(720.0, 460.0))
         .with_decorations(false)
         .with_transparent(true);
     if cfg.ui.always_on_top {
         viewport = viewport.with_always_on_top();
+    }
+    if cfg.tray.enabled && cfg.tray.start_minimized {
+        viewport = viewport.with_visible(false);
     }
 
     let native_options = eframe::NativeOptions {
@@ -149,6 +167,8 @@ fn run() -> anyhow::Result<()> {
     let context_messages = cfg.llm.context_messages;
     let max_history = cfg.data.max_history;
     let max_tool_log = cfg.data.max_tool_log;
+    let llm_cfg = cfg.llm;
+    let tray_cfg = cfg.tray;
     let shutdown_tx_for_app = shutdown_tx.clone();
     let shutdown_rx_tel = shutdown_rx.clone();
 
@@ -160,6 +180,11 @@ fn run() -> anyhow::Result<()> {
             let ctx_for_repaint = cc.egui_ctx.clone();
             let repaint: Repaint = Arc::new(move || ctx_for_repaint.request_repaint());
 
+            // Tray and global hotkey must be created on the main UI message-loop thread.
+            let (tray_ctrl, tray_rx, tray_notices) =
+                TrayController::init(&tray_cfg, Arc::clone(&repaint));
+            initial_notices.extend(tray_notices);
+
             let _guard = rt_handle.enter();
             let _tel_handle = telemetry::spawn_telemetry(
                 telemetry_interval,
@@ -170,8 +195,10 @@ fn run() -> anyhow::Result<()> {
             );
             let _worker_handle = worker::spawn_worker(
                 WorkerDeps {
+                    llm_cfg,
                     client,
                     executor,
+                    voice,
                     data_dir,
                     context_messages,
                     max_history,
@@ -188,10 +215,17 @@ fn run() -> anyhow::Result<()> {
                 cmd_tx,
                 event_rx,
                 telemetry_rx,
+                tray_rx,
+                tray_ctrl,
                 shutdown_tx_for_app,
+                active_provider,
                 provider_label,
+                tts_enabled,
                 opacity,
                 always_on_top,
+                tray_cfg.minimize_to_tray,
+                tray_cfg.start_minimized,
+                tray_cfg.hotkey,
                 app_names,
             )))
         }),

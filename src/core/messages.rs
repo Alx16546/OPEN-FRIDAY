@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::Provider;
 use crate::core::parser::AssistantAction;
 use crate::tools::notes::Note;
 
@@ -63,6 +64,9 @@ pub struct PendingAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssistantStatus {
     Idle,
+    Listening,
+    Transcribing,
+    Downloading,
     Thinking,
     Streaming,
     Executing,
@@ -73,12 +77,42 @@ impl AssistantStatus {
     pub fn label(self) -> &'static str {
         match self {
             AssistantStatus::Idle => "STANDBY",
+            AssistantStatus::Listening => "LISTENING",
+            AssistantStatus::Transcribing => "TRANSCRIBING",
+            AssistantStatus::Downloading => "DOWNLOADING AI",
             AssistantStatus::Thinking => "THINKING",
             AssistantStatus::Streaming => "RESPONDING",
             AssistantStatus::Executing => "EXECUTING",
             AssistantStatus::AwaitingConfirmation => "AWAITING APPROVAL",
         }
     }
+}
+
+/// Lifecycle state of the embedded pure-Rust local AI model.
+#[cfg_attr(not(feature = "embedded-llm"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelState {
+    NotDownloaded {
+        preset: String,
+        size_mb: u32,
+    },
+    Downloading {
+        file: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Cached {
+        preset: String,
+    },
+    Loading {
+        preset: String,
+    },
+    Ready {
+        preset: String,
+        arch: String,
+    },
+    #[cfg_attr(feature = "embedded-llm", allow(dead_code))]
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +146,13 @@ pub enum UiCommand {
     ResolveAction { id: u64, approved: bool },
     Cancel,
     WipeHistory,
+    SwitchProvider(Provider),
+    DownloadEmbeddedModel,
+    UnloadEmbeddedModel,
+    ToggleVoiceListening,
+    SetTtsEnabled(bool),
+    #[allow(dead_code)]
+    StopSpeaking,
 }
 
 /// Worker → UI.
@@ -132,4 +173,11 @@ pub enum WorkerEvent {
     Reminder(Note),
     HistoryWiped,
     Notice(Notice),
+    ProviderChanged {
+        provider: Provider,
+        label: String,
+    },
+    ModelState(ModelState),
+    AudioLevel(f32),
+    TtsStateChanged(bool),
 }

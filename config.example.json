@@ -1,18 +1,47 @@
 {
   "llm": {
-    "provider": "ollama",
-    "base_url": "http://localhost:11434",
-    "model": "llama3.2",
+    "provider": "embedded",
+    "base_url": "",
+    "model": "gpt-4o-mini",
+    "ollama_base_url": "http://localhost:11434",
+    "ollama_model": "llama3.2",
     "api_key": null,
     "api_key_env": "OPENAI_API_KEY",
     "temperature": 0.3,
     "max_tokens": 1024,
     "connect_timeout_secs": 10,
     "request_timeout_secs": 120,
-    "context_messages": 20
+    "context_messages": 20,
+    "embedded": {
+      "preset": "qwen2.5-0.5b",
+      "model_path": null,
+      "tokenizer_path": null,
+      "auto_download": true,
+      "top_p": 0.9,
+      "repeat_penalty": 1.1,
+      "repeat_last_n": 64,
+      "max_context_tokens": 2048,
+      "seed": 42
+    }
   },
   "telemetry": {
     "interval_ms": 1500
+  },
+  "voice": {
+    "tts_enabled": true,
+    "tts_rate": 1.0,
+    "tts_volume": 1.0,
+    "stt_provider": "auto",
+    "stt_url": "",
+    "stt_model": "whisper-1",
+    "stt_language": null,
+    "max_record_secs": 30
+  },
+  "tray": {
+    "enabled": true,
+    "hotkey": "Alt+Space",
+    "minimize_to_tray": true,
+    "start_minimized": false
   },
   "tools": {
     "apps": {
