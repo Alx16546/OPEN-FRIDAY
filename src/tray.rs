@@ -405,7 +405,7 @@ fn to_global_hotkey(spec: HotkeySpec) -> global_hotkey::hotkey::HotKey {
         mods |= Modifiers::SHIFT;
     }
     if spec.super_key {
-        mods |= Modifiers::SUPER;
+        mods |= Modifiers::META;
     }
     let code = match spec.key {
         HotkeyKey::Space => Code::Space,
