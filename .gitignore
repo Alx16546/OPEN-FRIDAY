@@ -1,0 +1,6 @@
+/target
+data/
+config.json
+*.pdb
+.DS_Store
+Thumbs.db

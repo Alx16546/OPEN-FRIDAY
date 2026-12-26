@@ -1,0 +1,46 @@
+{
+  "llm": {
+    "provider": "ollama",
+    "base_url": "http://localhost:11434",
+    "model": "llama3.2",
+    "api_key": null,
+    "api_key_env": "OPENAI_API_KEY",
+    "temperature": 0.3,
+    "max_tokens": 1024,
+    "connect_timeout_secs": 10,
+    "request_timeout_secs": 120,
+    "context_messages": 20
+  },
+  "telemetry": {
+    "interval_ms": 1500
+  },
+  "tools": {
+    "apps": {
+      "notepad": { "path": "notepad.exe", "args": [], "description": "Windows Notepad" },
+      "calculator": { "path": "calc.exe", "args": [], "description": "Windows Calculator" },
+      "explorer": { "path": "explorer.exe", "args": [], "description": "File Explorer" },
+      "paint": { "path": "mspaint.exe", "args": [], "description": "Microsoft Paint" },
+      "taskmgr": { "path": "taskmgr.exe", "args": [], "description": "Task Manager" },
+      "vscode": {
+        "path": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+        "args": [],
+        "description": "Visual Studio Code"
+      }
+    },
+    "url_schemes": ["https", "http"],
+    "url_domains": [],
+    "confirm_launches": false,
+    "clipboard_max_chars": 8000
+  },
+  "data": {
+    "dir": "data",
+    "max_history": 500,
+    "max_tool_log": 500
+  },
+  "ui": {
+    "width": 1040,
+    "height": 700,
+    "always_on_top": false,
+    "opacity": 0.92
+  }
+}
